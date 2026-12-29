@@ -1,70 +1,82 @@
 #include <SFGUI/ListBox.hpp>
+#include <SFGUI/Adjustment.hpp>
 #include <SFGUI/Context.hpp>
 #include <SFGUI/Engine.hpp>
 #include <SFGUI/RenderQueue.hpp>
-#include <SFGUI/Widgets.hpp>
+#include <SFGUI/Scrollbar.hpp>
+
+#include <SFML/Graphics/Font.hpp>
 
 #include <algorithm>
-
-#include <SFML/Graphics.hpp>
+#include <cmath>
+#include <iterator>
+#include <limits>
 
 namespace sfg {
 
-const ListBox::IndexType ListBox::NONE = -1;
-static const sf::String EMPTY = "";
-static const sf::Image EMPTY_IMAGE = sf::Image();
-
+// Signals.
 Signal::SignalID ListBox::OnSelect = 0;
 
-ListBox::Ptr ListBox::Create(  ) {
+const ListBox::IndexType ListBox::NONE = -1;
+static const sf::String EMPTY = "";
+static const sf::Image EMPTY_IMAGE;
+
+ListBox::ListBox() :
+	m_vertical_scrollbar( Scrollbar::Create( Scrollbar::Orientation::VERTICAL ) ),
+	m_highlighted_item( NONE ),
+	m_first_displayed_item( 0 ),
+	m_max_displayed_items_count( 0 ),
+	m_selection_mode( SelectionMode::DEFAULT ),
+	m_scrollbar_policy( ScrollbarPolicy::DEFAULT ),
+	m_item_text_policy( ItemTextPolicy::DEFAULT )
+{
+	m_vertical_scrollbar->GetAdjustment()->GetSignal( Adjustment::OnChange ).Connect( [this] { HandleScrollbarChange(); } );
+}
+
+ListBox::Ptr ListBox::Create() {
 	auto ptr = Ptr( new ListBox );
-	static_cast<Container::Ptr>( ptr )->Add( ptr->m_vertical_scrollbar );
+	ptr->Add( ptr->m_vertical_scrollbar );
 	return ptr;
 }
 
-ListBox::ListBox() :
-	Container(),
-	m_items(),
-	m_selection_mode(SelectionMode::DEFAULT),
-	m_selected_items(),
-	m_highlighted_item(NONE),
-	m_first_displayed_item(0),
-	m_max_displayed_items_count(0),
-	m_vertical_scrollbar(nullptr),
-	m_scrollbar_policy(ScrollbarPolicy::DEFAULT),
-	m_item_text_policy(ItemTextPolicy::DEFAULT),
-	m_displayed_items_texts(),
-	m_images_size()
-{
-	m_vertical_scrollbar = Scrollbar::Create(Scrollbar::Orientation::VERTICAL);
-	m_vertical_scrollbar->GetAdjustment()->GetSignal(sfg::Adjustment::OnChange).Connect(std::bind(&ListBox::OnScrollbarChanged, this));
-}
-
-std::unique_ptr<sfg::RenderQueue> ListBox::InvalidateImpl() const {
+std::unique_ptr<RenderQueue> ListBox::InvalidateImpl() const {
 	return Context::Get().GetEngine().CreateListBoxDrawable( std::dynamic_pointer_cast<const ListBox>( shared_from_this() ) );
 }
 
 sf::Vector2f ListBox::CalculateRequisition() {
-	auto text_padding = Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
-	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
-	const auto& font_name = Context::Get().GetEngine().GetProperty<std::string>( "FontName", shared_from_this() );
-	const auto& font = Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
-	auto font_size = Context::Get().GetEngine().GetProperty<unsigned int>( "FontSize", shared_from_this() );
-	auto dots_width = Context::Get().GetEngine().GetTextStringMetrics("...", *font, font_size).x;
+	const auto& engine = Context::Get().GetEngine();
+	auto padding = engine.GetProperty<float>( "Padding", shared_from_this() );
+	auto border_width = engine.GetProperty<float>( "BorderWidth", shared_from_this() );
+	const auto& font_name = engine.GetProperty<std::string>( "FontName", shared_from_this() );
+	auto font_size = engine.GetProperty<unsigned int>( "FontSize", shared_from_this() );
+	const auto& font = *Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
 
-	// Calculate the max width of items
-	float items_max_width = 0.f;
-	for( const Item& item : m_items ) {
-		items_max_width = std::max(items_max_width, Context::Get().GetEngine().GetTextStringMetrics(item.text, *font, font_size).x);
+	auto text_width = 0.f;
+
+	if( m_item_text_policy == ItemTextPolicy::SHRINK ) {
+		text_width = engine.GetTextStringMetrics( "...", font, font_size ).x;
+	}
+	else {
+		for( const auto& item : m_items ) {
+			text_width = std::max( text_width, engine.GetTextStringMetrics( item.text, font, font_size ).x );
+		}
 	}
 
-	return sf::Vector2f(
-		border_width * 2 + text_padding * 2
-			+ ( m_item_text_policy == ItemTextPolicy::RESIZE_LISTBOX ? items_max_width : dots_width )
-			+ ( IsScrollbarVisible() ? m_vertical_scrollbar->GetRequisition().x : 0.f )
-			+ ( GetImagesSize() != sf::Vector2f() ? m_images_size.x + text_padding : 0.f ), /* Add a supplementary text padding between the image and the text */
-		std::max(std::max(m_vertical_scrollbar->GetRequisition().y, 50.f), GetItemHeight() + 2*text_padding)
+	sf::Vector2f requisition(
+		text_width + GetImageSpace() + 2.f * ( border_width + padding ),
+		GetItemHeight() + 2.f * ( border_width + padding )
 	);
+
+	if( IsScrollbarVisible() ) {
+		requisition.x += GetScrollbarWidth();
+	}
+
+	if( m_scrollbar_policy != ScrollbarPolicy::VERTICAL_NEVER ) {
+		// Leave enough room for both steppers and the slider.
+		requisition.y = std::max( requisition.y, 3.f * GetScrollbarWidth() + 2.f * border_width );
+	}
+
+	return requisition;
 }
 
 const std::string& ListBox::GetName() const {
@@ -72,120 +84,81 @@ const std::string& ListBox::GetName() const {
 	return name;
 }
 
-void ListBox::AppendItem( const sf::String& str, const sf::Image& image ) {
-    m_items.push_back( Item{ str, image } );
-
-	UpdateDisplayedItems();
-    RequestResize();
-	HandleSizeChange();
-    Invalidate();
+void ListBox::AppendItem( const sf::String& text, const sf::Image& image ) {
+	InsertItem( GetItemsCount(), text, image );
 }
 
-void ListBox::InsertItem( IndexType index, const sf::String& str, const sf::Image& image ) {
-	m_items.insert( m_items.begin() + index, Item{ str, image } );
-
-	// Update next selected indexes (decrement them).
-	std::set<IndexType> new_selected_items;
-	std::transform(
-		m_selected_items.cbegin(),
-		m_selected_items.cend(),
-		std::inserter(new_selected_items, new_selected_items.end()),
-		[&](IndexType i){
-			if( i < index )
-			 	return i;
-			else
-				return ++i;
-		}
-	);
-	m_selected_items = std::move(new_selected_items);
-
-	UpdateDisplayedItems();
-    RequestResize();
-	HandleSizeChange();
-    Invalidate();
-}
-
-void ListBox::PrependItem( const sf::String& str, const sf::Image& image ) {
-    m_items.insert( m_items.begin(), Item{ str, image } );
-
-	// Update selected items indexes.
-	std::set<IndexType> new_selected_items;
-	std::transform(
-		m_selected_items.cbegin(),
-		m_selected_items.cend(),
-		std::inserter(new_selected_items, new_selected_items.end()),
-		[&](IndexType i){
-			return ++i;
-		}
-	);
-	m_selected_items = std::move(new_selected_items);
-
-	UpdateDisplayedItems();
-	RequestResize();
-	HandleSizeChange();
-    Invalidate();
-}
-
-void ListBox::ChangeItemText( IndexType index, const sf::String& str ) {
-	if( index >= static_cast<IndexType>( m_items.size() ) || index < 0 ) {
+void ListBox::InsertItem( IndexType index, const sf::String& text, const sf::Image& image ) {
+	if( index < 0 || index > GetItemsCount() ) {
 		return;
 	}
 
-	m_items[ static_cast<std::size_t>( index ) ].text = str;
+	m_items.insert( m_items.begin() + index, Item{ text, image } );
 
-	UpdateDisplayedItems();
-	Invalidate();
+	std::set<IndexType> selected_items;
+
+	for( auto selected_index : m_selected_items ) {
+		selected_items.insert( selected_index < index ? selected_index : selected_index + 1 );
+	}
+
+	m_selected_items = std::move( selected_items );
+
+	UpdateLayout();
+}
+
+void ListBox::PrependItem( const sf::String& text, const sf::Image& image ) {
+	InsertItem( 0, text, image );
+}
+
+void ListBox::ChangeItemText( IndexType index, const sf::String& text ) {
+	if( !IsValidIndex( index ) ) {
+		return;
+	}
+
+	m_items[static_cast<std::size_t>( index )].text = text;
+
+	UpdateLayout();
 }
 
 void ListBox::ChangeItemImage( IndexType index, const sf::Image& image ) {
-	if( index >= static_cast<IndexType>( m_items.size() ) || index < 0 ) {
+	if( !IsValidIndex( index ) ) {
 		return;
 	}
 
-	m_items[ static_cast<std::size_t>( index ) ].image = image;
+	m_items[static_cast<std::size_t>( index )].image = image;
 
 	Invalidate();
 }
 
 void ListBox::RemoveItem( IndexType index ) {
-	if( index >= static_cast<IndexType>( m_items.size() ) || index < 0 ) {
+	if( !IsValidIndex( index ) ) {
 		return;
 	}
 
-    m_items.erase( m_items.begin() + index );
-
-	// Remove it from the selected indexes.
+	m_items.erase( m_items.begin() + index );
 	m_selected_items.erase( index );
 
-	// Update next selected indexes (decrement them).
-	std::set<IndexType> new_selected_items;
-	std::transform(
-		m_selected_items.cbegin(),
-		m_selected_items.cend(),
-		std::inserter(new_selected_items, new_selected_items.end()),
-		[&](IndexType i){
-			if( i > index )
-			 	return --i;
-			else
-				return i;
-		}
-	);
-	m_selected_items = std::move(new_selected_items);
+	std::set<IndexType> selected_items;
 
-	UpdateDisplayedItems();
-	RequestResize();
-	HandleSizeChange();
-    Invalidate();
+	for( auto selected_index : m_selected_items ) {
+		selected_items.insert( selected_index < index ? selected_index : selected_index - 1 );
+	}
+
+	m_selected_items = std::move( selected_items );
+
+	if( !IsValidIndex( m_highlighted_item ) ) {
+		m_highlighted_item = NONE;
+	}
+
+	UpdateLayout();
 }
 
 void ListBox::Clear() {
-    m_items.clear();
+	m_items.clear();
 	m_selected_items.clear();
+	m_highlighted_item = NONE;
 
-	UpdateDisplayedItems();
-	RequestResize();
-	HandleSizeChange();
-	Invalidate();
+	UpdateLayout();
 }
 
 ListBox::IndexType ListBox::GetItemsCount() const {
@@ -193,31 +166,27 @@ ListBox::IndexType ListBox::GetItemsCount() const {
 }
 
 const sf::String& ListBox::GetItemText( IndexType index ) const {
-	if( index >= static_cast<IndexType>( m_items.size() ) || index < 0 ) {
+	if( !IsValidIndex( index ) ) {
 		return EMPTY;
 	}
 
-	return m_items[ static_cast<std::size_t>( index )].text;
+	return m_items[static_cast<std::size_t>( index )].text;
 }
 
 const sf::String& ListBox::GetDisplayedItemText( IndexType index ) const {
-	if( index >= static_cast<IndexType>( m_items.size() ) || index < 0 ) {
-		return EMPTY;
+	if( !IsValidIndex( index ) || m_item_text_policy != ItemTextPolicy::SHRINK ) {
+		return GetItemText( index );
 	}
 
-	if(m_item_text_policy == ItemTextPolicy::RESIZE_LISTBOX) {
-		return GetItemText( index );
-	} else {
-		return m_displayed_items_texts[ static_cast<std::size_t>( index ) ];
-	}
+	return m_displayed_items_texts[static_cast<std::size_t>( index )];
 }
 
 const sf::Image& ListBox::GetItemImage( IndexType index ) const {
-	if( index >= static_cast<IndexType>( m_items.size() ) || index < 0 ) {
+	if( !IsValidIndex( index ) ) {
 		return EMPTY_IMAGE;
 	}
 
-	return m_items[ static_cast<std::size_t>( index )].image;
+	return m_items[static_cast<std::size_t>( index )].image;
 }
 
 ListBox::IndexType ListBox::GetHighlightedItem() const {
@@ -225,44 +194,28 @@ ListBox::IndexType ListBox::GetHighlightedItem() const {
 }
 
 void ListBox::SetSelection( IndexType index ) {
-	if( m_selection_mode == SelectionMode::NO_SELECTION ) {
-		return;
-	}
-
-	m_selected_items.clear();
-	if( index != NONE ) {
-		m_selected_items.insert( index );
-	}
-
-	Invalidate();
+	SetSelection( { index } );
 }
 
 void ListBox::SetSelection( std::initializer_list<IndexType> indices ) {
-	if( m_selection_mode == SelectionMode::MULTI_SELECTION ) {
-		m_selected_items = std::set<IndexType>( indices.begin(), indices.end() );
+	m_selected_items.clear();
 
-		Invalidate();
-	} else if( m_selection_mode == SelectionMode::SINGLE_SELECTION ) {
-		if( indices.size() > 0) {
-			SetSelection( *( indices.begin() ) );
-		} else {
-			SetSelection( NONE );
-		}
-
-		Invalidate();
-	}
-}
-
-void ListBox::AppendToSelection( IndexType index ) {
-	if( m_selection_mode == SelectionMode::NO_SELECTION ) {
-		return;
-	}
-
-	if( m_selected_items.size() == 0 || m_selection_mode == SelectionMode::MULTI_SELECTION ) {
-		m_selected_items.insert( index );
+	for( auto index : indices ) {
+		AppendToSelection( index );
 	}
 
 	Invalidate();
+}
+
+void ListBox::AppendToSelection( IndexType index ) {
+	if( !IsValidIndex( index ) || m_selection_mode == SelectionMode::NO_SELECTION ) {
+		return;
+	}
+
+	if( m_selected_items.empty() || m_selection_mode == SelectionMode::MULTI_SELECTION ) {
+		m_selected_items.insert( index );
+		Invalidate();
+	}
 }
 
 void ListBox::RemoveFromSelection( IndexType index ) {
@@ -277,26 +230,24 @@ void ListBox::ClearSelection() {
 	Invalidate();
 }
 
-bool ListBox::IsItemSelected(IndexType index) const {
+bool ListBox::IsItemSelected( IndexType index ) const {
 	return m_selected_items.find( index ) != m_selected_items.end();
 }
 
 ListBox::IndexType ListBox::GetSelectedItemsCount() const {
-    return static_cast<IndexType>( m_selected_items.size() );
+	return static_cast<IndexType>( m_selected_items.size() );
 }
 
 ListBox::IndexType ListBox::GetSelectedItemIndex( IndexType index ) const {
-	if( index >= static_cast<IndexType>( m_selected_items.size() ) || index < 0 ) {
+	if( index < 0 || index >= GetSelectedItemsCount() ) {
 		return NONE;
 	}
 
-	auto it = m_selected_items.cbegin();
-	std::advance( it, index );
-	return *it;
+	return *std::next( m_selected_items.begin(), index );
 }
 
 const sf::String& ListBox::GetSelectedItemText( IndexType index ) const {
-	return m_items[ static_cast<std::size_t>( GetSelectedItemIndex( index ) ) ].text;
+	return GetItemText( GetSelectedItemIndex( index ) );
 }
 
 ListBox::IndexType ListBox::GetFirstDisplayedItemIndex() const {
@@ -304,7 +255,7 @@ ListBox::IndexType ListBox::GetFirstDisplayedItemIndex() const {
 }
 
 ListBox::IndexType ListBox::GetDisplayedItemsCount() const {
-	return std::min(m_max_displayed_items_count, static_cast<IndexType>( m_items.size() ) - m_first_displayed_item);
+	return std::min( m_max_displayed_items_count, GetItemsCount() - m_first_displayed_item );
 }
 
 ListBox::IndexType ListBox::GetMaxDisplayedItemsCount() const {
@@ -320,12 +271,12 @@ void ListBox::SetSelectionMode( SelectionMode mode ) {
 
 	if( m_selection_mode == SelectionMode::NO_SELECTION ) {
 		m_selected_items.clear();
-		Invalidate();
-	} else if( m_selection_mode == SelectionMode::SINGLE_SELECTION && m_selected_items.size() > 1 ) {
-		auto it = m_selected_items.begin();
-		std::advance( it, 1 );
-		m_selected_items.erase( it, m_selected_items.end() );
 	}
+	else if( m_selection_mode == SelectionMode::SINGLE_SELECTION && m_selected_items.size() > 1 ) {
+		m_selected_items.erase( std::next( m_selected_items.begin() ), m_selected_items.end() );
+	}
+
+	Invalidate();
 }
 
 ListBox::ScrollbarPolicy ListBox::GetScrollbarPolicy() const {
@@ -335,8 +286,7 @@ ListBox::ScrollbarPolicy ListBox::GetScrollbarPolicy() const {
 void ListBox::SetScrollbarPolicy( ScrollbarPolicy policy ) {
 	m_scrollbar_policy = policy;
 
-	RequestResize();
-	Invalidate();
+	UpdateLayout();
 }
 
 ListBox::ItemTextPolicy ListBox::GetItemTextPolicy() const {
@@ -346,262 +296,241 @@ ListBox::ItemTextPolicy ListBox::GetItemTextPolicy() const {
 void ListBox::SetItemTextPolicy( ItemTextPolicy policy ) {
 	m_item_text_policy = policy;
 
-	RequestResize();
-	Invalidate();
+	UpdateLayout();
 }
 
-sf::Vector2f ListBox::GetImagesSize() const {
+const sf::Vector2f& ListBox::GetImagesSize() const {
 	return m_images_size;
 }
 
-void ListBox::SetImagesSize(sf::Vector2f size) {
+void ListBox::SetImagesSize( const sf::Vector2f& size ) {
 	m_images_size = size;
 
-	UpdateDisplayedItems();
-	UpdateScrollbarAdjustment();
-	UpdateScrollbarAllocation();
-
-	UpdateDisplayedItemsText();
-
-	Invalidate();
+	UpdateLayout();
 }
 
 float ListBox::GetItemHeight() const {
 	const auto& font_name = Context::Get().GetEngine().GetProperty<std::string>( "FontName", shared_from_this() );
-	const auto& font = Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
 	auto font_size = Context::Get().GetEngine().GetProperty<unsigned int>( "FontSize", shared_from_this() );
-	auto line_height = Context::Get().GetEngine().GetFontLineHeight( *font, font_size );
+	const auto& font = *Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
 
-	return std::max(line_height, m_images_size.y);
+	return std::max( Context::Get().GetEngine().GetFontLineHeight( font, font_size ), m_images_size.y );
+}
+
+void ListBox::Refresh() {
+	UpdateLayout();
+
+	Container::Refresh();
 }
 
 void ListBox::HandleMouseEnter( int /*x*/, int /*y*/ ) {
-	if( !HasFocus() ) {
-		SetState( State::PRELIGHT );
-	}
+	SetState( State::PRELIGHT );
 }
 
 void ListBox::HandleMouseLeave( int /*x*/, int /*y*/ ) {
-	if( !HasFocus() ) {
-		SetState( State::NORMAL );
-	}
+	SetState( State::NORMAL );
+	SetHighlightedItem( NONE );
 }
 
 void ListBox::HandleMouseMoveEvent( int x, int y ) {
-	if( ( x == std::numeric_limits<int>::min() ) || ( y == std::numeric_limits<int>::min() ) ) {
-		return;
-	}
-
-	float realX = static_cast<float>( x ) - GetAllocation().left;
-	float realY = static_cast<float>( y ) - GetAllocation().top;
-
-	if( IsMouseInWidget() && ( !IsScrollbarVisible() || ( IsScrollbarVisible() && realX < m_vertical_scrollbar->GetAllocation().left ) ) ) {
-		//Highlight the item under the mouse
-		IndexType hovered_item_index = GetItemAt( realY );
-		m_highlighted_item = hovered_item_index;
-
-		Invalidate();
-	} else if( m_highlighted_item != NONE ) {
-		m_highlighted_item = NONE;
-
-		Invalidate();
+	if( IsMouseInWidget() ) {
+		SetHighlightedItem( GetItemAt( x, y ) );
 	}
 }
 
 void ListBox::HandleMouseButtonEvent( sf::Mouse::Button button, bool press, int x, int y ) {
-	if( ( x == std::numeric_limits<int>::min() ) || ( y == std::numeric_limits<int>::min() ) ) {
+	if( !press || button != sf::Mouse::Button::Left || !IsMouseInWidget() ) {
 		return;
 	}
 
-	float realX = static_cast<float>( x ) - GetAllocation().left;
-	float realY = static_cast<float>( y ) - GetAllocation().top;
+	GrabFocus();
 
-	if( IsMouseInWidget() ) {
-		if( button == sf::Mouse::Left && press ) {
-			if( !IsScrollbarVisible() || ( IsScrollbarVisible() && realX < m_vertical_scrollbar->GetAllocation().left ) ) {
-				if( m_selection_mode != SelectionMode::NO_SELECTION ) {
-					// Find out and select which item has been clicked.
-					IndexType clicked_item_index = GetItemAt( realY );
+	auto clicked_item = GetItemAt( x, y );
 
-					if( clicked_item_index != NONE ) { // Only change the selection if the user has clicked on an item.
-						// Determine whether the clicked item is new to the selection.
-						bool selection_changed = false;
-						if( m_selection_mode == SelectionMode::SINGLE_SELECTION || ( !sf::Keyboard::isKeyPressed( sf::Keyboard::LControl ) && !sf::Keyboard::isKeyPressed( sf::Keyboard::RControl ) ) ) {
-							// In SINGLE_SELECTION mode or when Ctrl is not pressed, if the clicked item was not in the selected items list, the selection has changed.
-							selection_changed = std::find( m_selected_items.begin(), m_selected_items.end(), clicked_item_index ) == m_selected_items.end();
+	if( clicked_item == NONE || m_selection_mode == SelectionMode::NO_SELECTION ) {
+		return;
+	}
 
-							// Clear the selection and add the item to the selection.
-							m_selected_items.clear();
-							m_selected_items.insert( clicked_item_index );
-						} else {
-							// In MULTI_SELECTION and when Ctrl is pressed, the selection has changed (as if the clicked item is already selected, it is removed from the selection).
-							selection_changed = true;
+	auto toggle = m_selection_mode == SelectionMode::MULTI_SELECTION &&
+		( sf::Keyboard::isKeyPressed( sf::Keyboard::Key::LControl ) || sf::Keyboard::isKeyPressed( sf::Keyboard::Key::RControl ) );
 
-							// Add or remove the clicked item, depending on if it was in the selection or not.
-							if(m_selected_items.find( clicked_item_index ) == m_selected_items.end() )
-								m_selected_items.insert( clicked_item_index );
-							else
-								m_selected_items.erase( clicked_item_index );
-						}
+	std::set<IndexType> selected_items;
 
-						if( selection_changed ) // Only emit the OnSelect signal if the selection changed.
-							GetSignals().Emit( OnSelect );
-					}
-				}
+	if( toggle ) {
+		selected_items = m_selected_items;
 
-				GrabFocus();
-				Invalidate();
-			}
+		if( selected_items.erase( clicked_item ) == 0 ) {
+			selected_items.insert( clicked_item );
 		}
 	}
-}
-
-ListBox::IndexType ListBox::GetItemAt( float y ) const {
-	auto text_padding = Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
-	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
-	const auto& font_name = Context::Get().GetEngine().GetProperty<std::string>( "FontName", shared_from_this() );
-	const auto& font = Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
-	auto line_height = GetItemHeight();
-
-	IndexType item_index = 0;
-	while(y > border_width + static_cast<float>( item_index ) * ( line_height + text_padding * 2 ) ) {
-		++item_index;
+	else {
+		selected_items.insert( clicked_item );
 	}
 
-	if( item_index == 0 )
-		return 0 + m_first_displayed_item;
-	else if( item_index > GetDisplayedItemsCount() )
-		return NONE;
-	else
-		return item_index - 1 + m_first_displayed_item;
-}
+	if( selected_items == m_selected_items ) {
+		return;
+	}
 
-bool ListBox::IsScrollbarVisible() const {
-	return ( m_scrollbar_policy == ScrollbarPolicy::VERTICAL_ALWAYS || ( m_scrollbar_policy == ScrollbarPolicy::VERTICAL_AUTOMATIC && GetMaxDisplayedItemsCount() < GetItemsCount() ) );
+	m_selected_items = std::move( selected_items );
+	Invalidate();
+
+	GetSignals().Emit( OnSelect );
 }
 
 void ListBox::HandleSizeChange() {
 	UpdateDisplayedItems();
-	UpdateScrollbarAdjustment();
-	UpdateScrollbarAllocation();
-
+	UpdateScrollbar();
 	UpdateDisplayedItemsText();
 
 	Invalidate();
 }
 
 bool ListBox::HandleAdd( Widget::Ptr widget ) {
-	// The user can't add widgets to the ListBox.
+	// The internal scrollbar is the only allowed child.
+	if( widget != m_vertical_scrollbar ) {
+#if defined( SFGUI_DEBUG )
+		std::cerr << "SFGUI warning: No widgets can be added to a ListBox.\n";
+#endif
 
-	if( widget == m_vertical_scrollbar && GetChildren().size() == 0 ) { // The scrollbar is an exception (added while creating the widget).
-		Container::HandleAdd( widget );
-		return true;
+		return false;
 	}
 
-	#if defined( SFGUI_DEBUG )
-		std::cerr << "SFGUI warning: No widgets can be added to a ListBox.\n";
-	#endif
-
-	return false;
+	return Container::HandleAdd( widget );
 }
 
-void ListBox::HandleRemove( Widget::Ptr /*widget*/ ){
+void ListBox::HandleRemove( Widget::Ptr /*widget*/ ) {
+#if defined( SFGUI_DEBUG )
 	std::cerr << "SFGUI warning: No widgets can be removed from a ListBox.\n";
+#endif
+}
+
+bool ListBox::IsValidIndex( IndexType index ) const {
+	return index >= 0 && index < GetItemsCount();
+}
+
+ListBox::IndexType ListBox::GetItemAt( int x, int y ) const {
+	auto padding = Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
+	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
+
+	auto local_x = static_cast<float>( x ) - GetAllocation().position.x;
+	auto local_y = static_cast<float>( y ) - GetAllocation().position.y - border_width;
+
+	if( local_y < 0.f || ( IsScrollbarVisible() && local_x >= m_vertical_scrollbar->GetAllocation().position.x ) ) {
+		return NONE;
+	}
+
+	auto displayed_index = static_cast<IndexType>( local_y / ( GetItemHeight() + 2.f * padding ) );
+
+	return displayed_index < GetDisplayedItemsCount() ? m_first_displayed_item + displayed_index : NONE;
+}
+
+void ListBox::SetHighlightedItem( IndexType index ) {
+	if( index == m_highlighted_item ) {
+		return;
+	}
+
+	m_highlighted_item = index;
+
+	Invalidate();
+}
+
+bool ListBox::IsScrollbarVisible() const {
+	return m_scrollbar_policy == ScrollbarPolicy::VERTICAL_ALWAYS ||
+		( m_scrollbar_policy == ScrollbarPolicy::VERTICAL_AUTOMATIC && m_max_displayed_items_count < GetItemsCount() );
+}
+
+float ListBox::GetScrollbarWidth() const {
+	return Context::Get().GetEngine().GetProperty<float>( "ScrollbarWidth", shared_from_this() );
+}
+
+float ListBox::GetImageSpace() const {
+	if( m_images_size == sf::Vector2f() ) {
+		return 0.f;
+	}
+
+	return m_images_size.x + Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
+}
+
+void ListBox::UpdateLayout() {
+	// The requisition depends on the scrollbar's visibility and thus on the displayed items.
+	UpdateDisplayedItems();
+	RequestResize();
+
+	// The allocation doesn't necessarily change, so don't rely on it to trigger the update.
+	HandleSizeChange();
 }
 
 void ListBox::UpdateDisplayedItems() {
-	auto text_padding = Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
+	auto padding = Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
 	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
-	const auto& font_name = Context::Get().GetEngine().GetProperty<std::string>( "FontName", shared_from_this() );
-	const auto& font = Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
-	auto line_height = GetItemHeight();
 
-	// Update the displayed items count.
-	float items_height = 0.f;
-	m_max_displayed_items_count = 0;
-	while(items_height < GetAllocation().height - border_width * 2.f + text_padding ) {
-		items_height += line_height + text_padding * 2.f;
-		++m_max_displayed_items_count;
-	}
-	if(m_max_displayed_items_count > 0)
-		--m_max_displayed_items_count;
+	// The last item may be displayed without its bottom padding.
+	auto available_height = std::max( GetAllocation().size.y - 2.f * border_width + padding, 0.f );
 
-	// If there aren't enough items from m_first_displayed_item to
-	// m_first_displayed_item + m_max_displayed_items_count, decrement
-	// m_first_displayed_item.
-	if(m_first_displayed_item + m_max_displayed_items_count > static_cast<IndexType>( m_items.size() ) ) {
-		m_first_displayed_item = std::max( static_cast<IndexType>( m_items.size() ) - m_max_displayed_items_count, static_cast<IndexType>( 0 ) );
-	}
+	m_max_displayed_items_count = static_cast<IndexType>( available_height / ( GetItemHeight() + 2.f * padding ) );
+	m_first_displayed_item = std::clamp( m_first_displayed_item, 0, std::max( GetItemsCount() - m_max_displayed_items_count, 0 ) );
 }
 
-void ListBox::UpdateScrollbarAdjustment() {
+void ListBox::UpdateScrollbar() {
+	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
+	auto scrollbar_width = GetScrollbarWidth();
+
 	m_vertical_scrollbar->GetAdjustment()->Configure(
 		static_cast<float>( m_first_displayed_item ),
 		0.f,
-		static_cast<float>( m_items.size() ),
+		static_cast<float>( std::max( GetItemsCount(), m_max_displayed_items_count ) ),
 		1.f,
 		static_cast<float>( m_max_displayed_items_count ),
 		static_cast<float>( m_max_displayed_items_count )
 	);
-}
 
-void ListBox::UpdateScrollbarAllocation() {
-	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
-	m_vertical_scrollbar->SetAllocation( sf::FloatRect(
-		GetAllocation().width - border_width - m_vertical_scrollbar->GetRequisition().x,
-		border_width,
-		m_vertical_scrollbar->GetRequisition().x,
-		GetAllocation().height - border_width * 2.f
-	) );
+	m_vertical_scrollbar->SetAllocation(
+		sf::FloatRect(
+			{ GetAllocation().size.x - border_width - scrollbar_width, border_width },
+			{ scrollbar_width, GetAllocation().size.y - 2.f * border_width }
+		)
+	);
 
-	m_vertical_scrollbar->RequestResize();
-	m_vertical_scrollbar->Invalidate();
 	m_vertical_scrollbar->Show( IsScrollbarVisible() );
-
-	Invalidate();
+	m_vertical_scrollbar->Invalidate();
 }
 
 void ListBox::UpdateDisplayedItemsText() {
 	m_displayed_items_texts.clear();
-	if(m_item_text_policy == ItemTextPolicy::RESIZE_LISTBOX)
+
+	if( m_item_text_policy != ItemTextPolicy::SHRINK ) {
 		return;
-
-	auto text_padding = Context::Get().GetEngine().GetProperty<float>( "Padding", shared_from_this() );
-	auto border_width = Context::Get().GetEngine().GetProperty<float>( "BorderWidth", shared_from_this() );
-	const auto& font_name = Context::Get().GetEngine().GetProperty<std::string>( "FontName", shared_from_this() );
-	const auto& font = Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
-	auto font_size = Context::Get().GetEngine().GetProperty<unsigned int>( "FontSize", shared_from_this() );
-	auto dots_width = Context::Get().GetEngine().GetTextStringMetrics("...", *font, font_size).x;
-
-	float max_width = GetAllocation().width - border_width * 2 - text_padding * 2 - ( IsScrollbarVisible() ? m_vertical_scrollbar->GetAllocation().width : 0 );
-
-	for(auto& item : m_items) {
-		if( Context::Get().GetEngine().GetTextStringMetrics( item.text, *font, font_size ).x < max_width - ( GetImagesSize() != sf::Vector2f() ? m_images_size.x + text_padding : 0.f ) ) {
-			// The item's text is fully displayable in the listbox's width.
-			m_displayed_items_texts.push_back( item.text );
-		} else {
-			// We need to shrink the text so that it will fit inside the listbox (and don't forget some width for "...").
-			sf::String displayableText;
-
-			while( displayableText.getSize() < item.text.getSize() &&
-				Context::Get().GetEngine().GetTextStringMetrics( displayableText, *font, font_size ).x
-				<= max_width - dots_width - ( GetImagesSize() != sf::Vector2f() ? m_images_size.x + text_padding : 0.f ) ) {
-				displayableText += item.text[ displayableText.getSize() ];
-			}
-
-			if(displayableText.getSize() > 0)
-				displayableText.erase( displayableText.getSize() - 1 ); // Removes the last character as it is going outside of the available space.
-
-			displayableText += "...";
-			m_displayed_items_texts.push_back( displayableText );
-		}
 	}
 
-	Invalidate();
+	const auto& engine = Context::Get().GetEngine();
+	auto padding = engine.GetProperty<float>( "Padding", shared_from_this() );
+	auto border_width = engine.GetProperty<float>( "BorderWidth", shared_from_this() );
+	const auto& font_name = engine.GetProperty<std::string>( "FontName", shared_from_this() );
+	auto font_size = engine.GetProperty<unsigned int>( "FontSize", shared_from_this() );
+	const auto& font = *Context::Get().GetEngine().GetResourceManager().GetFont( font_name );
+
+	auto max_width = GetAllocation().size.x - 2.f * ( border_width + padding ) - GetImageSpace() - ( IsScrollbarVisible() ? GetScrollbarWidth() : 0.f );
+
+	for( const auto& item : m_items ) {
+		auto text = item.text;
+
+		if( engine.GetTextStringMetrics( text, font, font_size ).x > max_width ) {
+			auto length = std::size_t( 0 );
+
+			while( length < item.text.getSize() && engine.GetTextStringMetrics( item.text.substring( 0, length + 1 ) + "...", font, font_size ).x <= max_width ) {
+				++length;
+			}
+
+			text = item.text.substring( 0, length ) + "...";
+		}
+
+		m_displayed_items_texts.push_back( text );
+	}
 }
 
-void ListBox::OnScrollbarChanged() {
-	m_first_displayed_item = static_cast<IndexType>( m_vertical_scrollbar->GetAdjustment()->GetValue() );
+void ListBox::HandleScrollbarChange() {
+	m_first_displayed_item = static_cast<IndexType>( std::lround( m_vertical_scrollbar->GetAdjustment()->GetValue() ) );
+
 	UpdateDisplayedItems();
 
 	Invalidate();

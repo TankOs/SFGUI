@@ -58,6 +58,12 @@ if( NOT ( "${PROJECT_SOURCE_DIR}" STREQUAL "${PROJECT_BINARY_DIR}" ) )
 	)
 	
 	add_custom_command(
+		TARGET "ListBox" POST_BUILD
+		COMMAND "${CMAKE_COMMAND}"
+		ARGS -E copy_directory "${PROJECT_SOURCE_DIR}/examples/data" "${PROJECT_BINARY_DIR}/examples/data"
+	)
+
+	add_custom_command(
 		TARGET "Canvas" POST_BUILD
 		COMMAND "${CMAKE_COMMAND}"
 		ARGS -E copy_directory "${PROJECT_SOURCE_DIR}/examples/data" "${PROJECT_BINARY_DIR}/examples/data"
